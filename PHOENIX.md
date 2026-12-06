@@ -33,14 +33,14 @@ Set before starting ComfyUI (system env, `.env` beside ComfyUI, or launcher scri
 
 | Variable | Example | Purpose |
 |----------|---------|---------|
-| `PHOENIX_ENABLED` | `1` | Master switch (default on with a valid explicit endpoint and tracing packages installed) |
+| `PHOENIX_ENABLED` | `1` | Master switch (off by default; requires a valid explicit endpoint and tracing packages) |
 | `PHOENIX_PROJECT_NAME` | `comfyui-ollama` | Phoenix project |
 | `PHOENIX_COLLECTOR_ENDPOINT` | `http://192.168.6.124:4317` | Explicit collector; falls back to `OTEL_EXPORTER_OTLP_ENDPOINT` if unset or empty |
 | `PHOENIX_API_KEY` | *(System API key)* | Required when Phoenix auth is enabled |
 | `PHOENIX_CAPTURE_CONTENT` | `1` | Off by default; opt in to full content only for an explicitly configured trusted IP |
 | `PHOENIX_BATCH` | `0` | `0` = export each span immediately (easier debugging) |
 | `PHOENIX_CONTENT_LIMIT` | `20000` | Max chars per text attribute |
-| `PHOENIX_SESSION_PREFIX` | `flux-lora` | Optional namespace prepended to session IDs in content mode |
+| `PHOENIX_SESSION_PREFIX` | `flux-lora` | Optional namespace for locally derived session IDs in content mode |
 | `PHOENIX_TAGS` | `lora-select,dev` | Extra comma-separated Phoenix filter tags in content mode |
 
 Homelab Phoenix UI: `https://phoenix.infra.realemail.app`
@@ -65,11 +65,29 @@ Homelab Phoenix UI: `https://phoenix.infra.realemail.app`
   or tunnel must be under your control, must not redirect or relay traces to an
   untrusted destination, and must protect content in transit and at rest. Use
   authenticated transport with TLS where appropriate. Content mode can include
-  prompts, replies, thinking, invocation options, errors, and request identifiers.
+  prompts, replies, thinking, input image previews, invocation options, exception
+  class names, and request identifiers. Exception messages and stack traces
+  are not exported in either mode. Oversized images are downscaled and encoded
+  as bounded JPEG previews for tracing only; Ollama still receives the original input.
 - Metadata-only spans retain fixed node/LLM labels, counts, timings, and status.
   They omit prompt/response text, detailed errors, invocation options, model and
   request identifiers, tags, and request URLs. Project names are operator-defined
   routing labels; keep them free of sensitive data.
+
+### Optional Windows Credential Manager fallback
+
+`PHOENIX_API_KEY` takes precedence. With no process API key, Windows launcher
+configuration can opt in to a Credential Manager lookup by setting all three:
+
+- `PHOENIX_WINDOWS_CREDENTIAL_ENDPOINT`: exactly the explicit collector URL,
+  including the scheme, port, and path as configured, if present.
+- `PHOENIX_WINDOWS_CREDENTIAL_SERVICE` and `PHOENIX_WINDOWS_CREDENTIAL_USERNAME`:
+  the service and username for a credential provisioned locally for that collector.
+
+The lookup uses the Windows vault backend from the optional `keyring` package in
+ComfyUI's Python environment. A missing package, missing credential, or endpoint
+mismatch skips the fallback. Use a receiver and transport you control; do not
+configure a redirecting receiver. This does not change the content-capture gate.
 
 ### UmeAiRT launcher file pattern
 
@@ -86,6 +104,8 @@ If you start ComfyUI with `UmeAiRT-Start-ComfyUI.bat`, these one-line files unde
 ## Sessions
 
 In content mode, Phoenix **Sessions** group related traces into a conversation-style thread.
+A nonempty ambient OpenTelemetry session ID takes precedence and is used as-is.
+Otherwise, the nodes derive session IDs as follows:
 
 | Node | Session ID | Groups |
 |------|------------|--------|
