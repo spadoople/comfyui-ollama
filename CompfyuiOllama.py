@@ -76,8 +76,28 @@ def _get_phoenix_tracing() -> tuple[Any, bool]:
         return _PHOENIX_TRACING
 
 
+def _phoenix_api_key(endpoint: str) -> str | None:
+    key = os.getenv("PHOENIX_API_KEY")
+    if key or os.name != "nt":
+        return key
+
+    bound_endpoint = os.getenv("PHOENIX_WINDOWS_CREDENTIAL_ENDPOINT", "").strip()
+    service = os.getenv("PHOENIX_WINDOWS_CREDENTIAL_SERVICE")
+    username = os.getenv("PHOENIX_WINDOWS_CREDENTIAL_USERNAME")
+    if not bound_endpoint or endpoint != bound_endpoint or not service or not username:
+        return None
+
+    try:
+        from keyring.backends.Windows import WinVaultKeyring
+
+        return WinVaultKeyring().get_password(service, username) or None
+    except Exception:
+        # Optional workstation integration must not break inference or reveal credential details.
+        return None
+
+
 def _init_phoenix_tracing() -> tuple[Any, bool]:
-    if not _phoenix_truthy_env("PHOENIX_ENABLED"):
+    if not _phoenix_truthy_env("PHOENIX_ENABLED", "0"):
         return None, False
 
     config = _phoenix_endpoint()
@@ -95,7 +115,7 @@ def _init_phoenix_tracing() -> tuple[Any, bool]:
             endpoint=endpoint,
             protocol=protocol,
             project_name=os.getenv("PHOENIX_PROJECT_NAME", "comfyui-ollama"),
-            api_key=os.getenv("PHOENIX_API_KEY"),
+            api_key=_phoenix_api_key(endpoint),
             batch=_phoenix_truthy_env("PHOENIX_BATCH", "0"),
             auto_instrument=False,
             verbose=False,
@@ -192,11 +212,7 @@ def _phoenix_mark_error(span, exc: BaseException, capture_content: bool) -> None
 
         if capture_content:
             _phoenix_set(span, "exception.type", exc.__class__.__name__)
-            _phoenix_set(span, "exception.message", str(exc))
-            span.set_status(Status(StatusCode.ERROR, str(exc)))
-            span.record_exception(exc)
-        else:
-            span.set_status(Status(StatusCode.ERROR))
+        span.set_status(Status(StatusCode.ERROR))
     except Exception:
         pass
 
@@ -273,12 +289,14 @@ def _phoenix_extract_token_counts(response) -> tuple[int | None, int | None]:
     )
 
 
-def _phoenix_build_generate_messages(system: str | None, prompt: str | None) -> list[dict[str, str]]:
+def _phoenix_build_generate_messages(
+    system: str | None, prompt: str | None, *, has_images: bool = False,
+) -> list[dict[str, str]]:
     messages: list[dict[str, str]] = []
     if system:
         messages.append({"role": "system", "content": system})
-    if prompt:
-        messages.append({"role": "user", "content": prompt})
+    if prompt or has_images:
+        messages.append({"role": "user", "content": prompt or ""})
     return messages
 
 
@@ -374,6 +392,46 @@ def _phoenix_record_llm_messages(
         _phoenix_set_text(span, helpers["input_value_attr"], json.dumps(input_messages, ensure_ascii=False))
     if output_text is not None:
         _phoenix_set_text(span, helpers["output_value_attr"], output_text)
+
+
+def _phoenix_image_url(data: str) -> str | None:
+    url = f"data:image/png;base64,{data}"
+    if len(url) <= 31_000:
+        return url
+
+    try:
+        with Image.open(BytesIO(base64.b64decode(data, validate=True))) as source:
+            image = source.convert("RGB")
+        image.thumbnail((512, 512), Image.Resampling.LANCZOS)
+        while True:
+            buffer = BytesIO()
+            image.save(buffer, format="JPEG", quality=75)
+            if buffer.tell() <= 23_000:
+                return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+            size = tuple(max(1, side * 3 // 4) for side in image.size)
+            if size == image.size:
+                return None
+            image.thumbnail(size, Image.Resampling.LANCZOS)
+    except (ValueError, OSError, Image.DecompressionBombError):
+        return None
+
+
+def _phoenix_record_input_images(span, messages: list[dict[str, str]], images: list[str] | None) -> None:
+    if span is None or not images or not messages:
+        return
+    message = f"llm.input_messages.{len(messages) - 1}.message"
+    _phoenix_set_text(span, f"{message}.role", messages[-1]["role"])
+    _phoenix_set(span, f"{message}.contents.0.message_content.type", "text")
+    _phoenix_set_text(span, f"{message}.contents.0.message_content.text", messages[-1]["content"])
+    index = 1
+    for data in images:
+        url = _phoenix_image_url(data)
+        if url is None:
+            continue
+        content = f"{message}.contents.{index}.message_content"
+        _phoenix_set(span, f"{content}.type", "image")
+        _phoenix_set(span, f"{content}.image.image.url", url)
+        index += 1
 
 
 def _phoenix_record_ollama_result(
@@ -488,6 +546,15 @@ def _phoenix_get_execution_context() -> tuple[str | None, str | None]:
 
 
 def _phoenix_resolve_session_id(*, chat_session_key: str | None = None) -> str | None:
+    try:
+        from opentelemetry.context import get_value
+
+        ambient_session = get_value("session.id")
+        if isinstance(ambient_session, str) and ambient_session:
+            return ambient_session
+    except ImportError:
+        pass
+
     session_id: str | None
     if chat_session_key:
         session_id = f"ollama-chat:{chat_session_key}"
@@ -930,8 +997,9 @@ format: {format}
                     "ollama.format": format,
                     "input.mime_type": "text/plain",
                 })
-                input_messages = _phoenix_build_generate_messages(system, prompt)
+                input_messages = _phoenix_build_generate_messages(system, prompt, has_images=bool(images_b64))
                 _phoenix_record_llm_messages(span, input_messages, None)
+                _phoenix_record_input_images(span, input_messages, images_b64)
             for key, value in phoenix_attrs.items():
                 _phoenix_set(span, key, value)
             started_at = time.perf_counter()
@@ -1232,6 +1300,7 @@ format: {format}
                 })
                 input_messages = _phoenix_sanitize_messages(messages_for_api)
                 _phoenix_record_llm_messages(span, input_messages, None)
+                _phoenix_record_input_images(span, input_messages, images_b64)
             for key, value in phoenix_attrs.items():
                 _phoenix_set(span, key, value)
             started_at = time.perf_counter()
