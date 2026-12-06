@@ -2,5 +2,5 @@ ollama==0.6.0
 dotenv
 
 # Optional Phoenix tracing (set PHOENIX_ENABLED=1 and env vars below)
-arize-phoenix-otel>=0.16
+arize-phoenix-otel>=0.17.3
 openinference-semantic-conventions>=0.1.48
