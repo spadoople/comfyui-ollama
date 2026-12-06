@@ -2,7 +2,7 @@
 
 This fork adds optional [Arize Phoenix](https://github.com/Arize-ai/phoenix) tracing
 for `OllamaGenerateV2` and `OllamaChat`. Tracing is **fail-open**: if Phoenix is
-down or packages are missing, ComfyUI generation continues.
+not configured, down, or packages are missing, ComfyUI generation continues.
 
 Upstream: [stavsap/comfyui-ollama](https://github.com/stavsap/comfyui-ollama)
 
@@ -33,17 +33,43 @@ Set before starting ComfyUI (system env, `.env` beside ComfyUI, or launcher scri
 
 | Variable | Example | Purpose |
 |----------|---------|---------|
-| `PHOENIX_ENABLED` | `1` | Master switch (default on if packages installed) |
+| `PHOENIX_ENABLED` | `1` | Master switch (default on with a valid explicit endpoint and tracing packages installed) |
 | `PHOENIX_PROJECT_NAME` | `comfyui-ollama` | Phoenix project |
-| `PHOENIX_COLLECTOR_ENDPOINT` | `http://192.168.6.124:4317/v1/traces` | Homelab Phoenix OTLP HTTP |
+| `PHOENIX_COLLECTOR_ENDPOINT` | `http://192.168.6.124:4317` | Explicit collector; falls back to `OTEL_EXPORTER_OTLP_ENDPOINT` if unset or empty |
 | `PHOENIX_API_KEY` | *(System API key)* | Required when Phoenix auth is enabled |
-| `PHOENIX_CAPTURE_CONTENT` | `1` | Full prompt/response on private LAN collectors |
+| `PHOENIX_CAPTURE_CONTENT` | `1` | Off by default; opt in to full content only for an explicitly configured trusted IP |
 | `PHOENIX_BATCH` | `0` | `0` = export each span immediately (easier debugging) |
 | `PHOENIX_CONTENT_LIMIT` | `20000` | Max chars per text attribute |
-| `PHOENIX_SESSION_PREFIX` | `flux-lora` | Optional namespace prepended to session IDs |
-| `PHOENIX_TAGS` | `lora-select,dev` | Extra comma-separated Phoenix filter tags |
+| `PHOENIX_SESSION_PREFIX` | `flux-lora` | Optional namespace prepended to session IDs in content mode |
+| `PHOENIX_TAGS` | `lora-select,dev` | Extra comma-separated Phoenix filter tags in content mode |
 
 Homelab Phoenix UI: `https://phoenix.infra.realemail.app`
+
+### Collector transport and content policy
+
+- Use `http://192.168.6.124:4317` for OTLP/gRPC (no path) or
+  `http://192.168.6.124:6006/v1/traces` for an OTLP/HTTP receiver. Use the
+  actual receiver's port and full path; don’t append `/v1/traces` to a gRPC port.
+- Without a valid explicit HTTP(S) collector URL, tracing is disabled. This fork
+  does not fall back to a default endpoint or let `.env.phoenix` choose the
+  collector; implicit routing could send telemetry or credentials to an
+  unintended destination. Configure authentication for that destination; on
+  SDKs that discover credentials, set `PHOENIX_DISCOVER_CONFIG=false` if only
+  process-provided credentials should be used.
+- Content capture requires both `PHOENIX_CAPTURE_CONTENT=1` and a literal
+  loopback, RFC1918 IPv4, or IPv6 ULA address in that URL. `localhost` and other
+  DNS names never qualify. The endpoint and capture decision are fixed at first
+  tracing initialization. Restart ComfyUI to apply changes.
+- A private address is not proof of collector identity or physical locality.
+  Enable content only if you trust the receiver and its network path. Any proxy
+  or tunnel must be under your control, must not redirect or relay traces to an
+  untrusted destination, and must protect content in transit and at rest. Use
+  authenticated transport with TLS where appropriate. Content mode can include
+  prompts, replies, thinking, invocation options, errors, and request identifiers.
+- Metadata-only spans retain fixed node/LLM labels, counts, timings, and status.
+  They omit prompt/response text, detailed errors, invocation options, model and
+  request identifiers, tags, and request URLs. Project names are operator-defined
+  routing labels; keep them free of sensitive data.
 
 ### UmeAiRT launcher file pattern
 
@@ -59,7 +85,7 @@ If you start ComfyUI with `UmeAiRT-Start-ComfyUI.bat`, these one-line files unde
 
 ## Sessions
 
-Phoenix **Sessions** group related traces into a conversation-style thread.
+In content mode, Phoenix **Sessions** group related traces into a conversation-style thread.
 
 | Node | Session ID | Groups |
 |------|------------|--------|
@@ -71,7 +97,7 @@ With `PHOENIX_SESSION_PREFIX=flux-lora`, session IDs become
 
 ## Tags and metadata
 
-Every traced span gets Phoenix filter tags:
+Content-mode spans get Phoenix filter tags:
 
 - `node-type:OllamaGenerateV2` or `node-type:OllamaChat`
 - `model:<ollama-model-name>`
@@ -90,7 +116,8 @@ After one `OllamaGenerateV2` run, open Phoenix → project `comfyui-ollama`:
 
 - Span kind **LLM** (not Unknown)
 - Non-zero token counts
-- Readable input/output messages (not a Python object repr)
+- Readable input/output messages only with content capture explicitly enabled;
+  otherwise no message text, session IDs, or detailed errors
 
 ## Merge upstream releases
 
@@ -105,7 +132,7 @@ git push origin main
 Phoenix helpers are marked in `CompfyuiOllama.py`:
 
 ```text
-# --- Phoenix tracing helpers (Codex) ---
+# --- Phoenix tracing helpers (explicit collector opt-in) ---
 ...
-# --- End Phoenix tracing helpers (Codex) ---
+# --- End Phoenix tracing helpers ---
 ```
