@@ -4,8 +4,9 @@ import random
 import re
 import json
 import time
-from contextlib import nullcontext
-from urllib.parse import urlparse
+from contextlib import contextmanager, nullcontext
+from threading import Lock
+from urllib.parse import urlsplit
 import ipaddress
 
 from ollama import Client
@@ -23,97 +24,138 @@ from dataclasses import dataclass, field
 from pydantic.json_schema import JsonSchemaValue
 
 
-# --- Phoenix tracing helpers (Codex, local-content-safe) ---
-_PHOENIX_TRACER = None
-_PHOENIX_INIT_ATTEMPTED = False
+# --- Phoenix tracing helpers (explicit collector opt-in) ---
+_PHOENIX_TRACING: tuple[Any, bool] | None = None
+_PHOENIX_LOCK = Lock()
+_TRUSTED_COLLECTOR_NETWORKS = tuple(
+    ipaddress.ip_network(network)
+    for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+)
 
 
 def _phoenix_truthy_env(name: str, default: str = "1") -> bool:
     return os.getenv(name, default).strip().lower() not in {"0", "false", "no", "off", ""}
 
 
-def _phoenix_endpoint() -> str | None:
-    return os.getenv("PHOENIX_COLLECTOR_ENDPOINT") or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
-
-
-def _phoenix_endpoint_is_local() -> bool:
-    endpoint = _phoenix_endpoint()
-    if not endpoint:
-        # Phoenix's helper defaults to localhost when no endpoint is supplied.
-        return True
+def _phoenix_endpoint() -> tuple[str, str, bool] | None:
+    endpoint = (
+        os.getenv("PHOENIX_COLLECTOR_ENDPOINT") or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or ""
+    ).strip()
+    if not endpoint or any(c.isspace() or ord(c) < 32 or c in "\\?#\x7f" for c in endpoint):
+        return None
     try:
-        host = urlparse(endpoint).hostname or ""
-    except Exception:
-        return False
-
-    host_l = host.lower()
-    if host_l in {"localhost", "127.0.0.1", "::1"}:
-        return True
-
-    # Treat RFC1918/private LAN collector IPs as local for homelab tracing.
-    # This allows full prompt/response capture to a private Phoenix collector
-    # such as 192.168.x.x without permitting arbitrary public endpoints.
-    try:
-        ip = ipaddress.ip_address(host_l.strip("[]"))
-        return ip.is_private or ip.is_loopback
+        parsed = urlsplit(endpoint)
+        host, port = parsed.hostname, parsed.port
     except ValueError:
-        return False
-
-
-def _get_phoenix_tracer():
-    """Return a Phoenix/OpenInference tracer, or None if tracing is unavailable.
-
-    This is lazy and fail-open so ComfyUI generation continues if Phoenix is
-    down, unconfigured, or the optional package is missing.
-    """
-    global _PHOENIX_TRACER, _PHOENIX_INIT_ATTEMPTED
-    if _PHOENIX_TRACER is not None:
-        return _PHOENIX_TRACER
-    if _PHOENIX_INIT_ATTEMPTED:
         return None
-    _PHOENIX_INIT_ATTEMPTED = True
-
-    if not _phoenix_truthy_env("PHOENIX_ENABLED", "1"):
+    if parsed.scheme not in {"http", "https"} or not host or port == 0 or "%" in host:
         return None
-
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None:
+        authority += f":{port}"
+    if parsed.netloc.lower() != authority:
+        return None
     try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.removesuffix(".").split(".")
+        if not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
+            return None
+        trusted = False
+    else:
+        trusted = address.is_loopback or any(address in network for network in _TRUSTED_COLLECTOR_NETWORKS)
+    protocol = "http/protobuf" if parsed.path.strip("/") else "grpc"
+    return endpoint, protocol, trusted
+
+
+def _get_phoenix_tracing() -> tuple[Any, bool]:
+    global _PHOENIX_TRACING
+    with _PHOENIX_LOCK:
+        if _PHOENIX_TRACING is None:
+            _PHOENIX_TRACING = _init_phoenix_tracing()
+        return _PHOENIX_TRACING
+
+
+def _init_phoenix_tracing() -> tuple[Any, bool]:
+    if not _phoenix_truthy_env("PHOENIX_ENABLED"):
+        return None, False
+
+    config = _phoenix_endpoint()
+    if config is None:
+        # Do not let SDK discovery choose a destination (possibly with process credentials).
+        print("[comfyui-ollama] Phoenix tracing disabled: no valid explicit collector endpoint")
+        return None, False
+    endpoint, protocol, trusted = config
+    capture_content = trusted and os.getenv("PHOENIX_CAPTURE_CONTENT", "").strip() == "1"
+    try:
+        from opentelemetry.sdk.resources import Resource
         from phoenix.otel import register
 
-        kwargs = {
-            "project_name": os.getenv("PHOENIX_PROJECT_NAME", "comfyui-ollama"),
-            "batch": _phoenix_truthy_env("PHOENIX_BATCH", "0"),
-            "auto_instrument": False,
-            "verbose": _phoenix_truthy_env("PHOENIX_VERBOSE", "0"),
-        }
-        endpoint = _phoenix_endpoint()
-        api_key = os.getenv("PHOENIX_API_KEY")
-        if endpoint:
-            kwargs["endpoint"] = endpoint
-        if api_key:
-            kwargs["api_key"] = api_key
-
-        provider = register(**kwargs)
-        _PHOENIX_TRACER = provider.get_tracer("comfyui-ollama")
-        content_mode = "full local content" if _phoenix_capture_content() else "metadata only"
-        auth_mode = "present" if api_key else "missing"
-        print(f"[comfyui-ollama] Phoenix tracing enabled: project={kwargs['project_name']} endpoint={endpoint or 'default-local'} mode={content_mode} auth={auth_mode} batch={kwargs['batch']}")
-        return _PHOENIX_TRACER
-    except Exception as exc:
-        print(f"[comfyui-ollama] Phoenix tracing disabled: {exc}")
-        return None
+        provider = register(
+            endpoint=endpoint,
+            protocol=protocol,
+            project_name=os.getenv("PHOENIX_PROJECT_NAME", "comfyui-ollama"),
+            api_key=os.getenv("PHOENIX_API_KEY"),
+            batch=_phoenix_truthy_env("PHOENIX_BATCH", "0"),
+            auto_instrument=False,
+            verbose=False,
+            set_global_tracer_provider=False,
+            resource=Resource({}),
+        )
+        tracer = provider.get_tracer("comfyui-ollama")
+    except Exception:
+        print("[comfyui-ollama] Phoenix tracing disabled: SDK initialization failed")
+        return None, False
+    mode = "content enabled" if capture_content else "metadata only"
+    print(f"[comfyui-ollama] Phoenix tracing enabled: {mode}")
+    return tracer, capture_content
 
 
-def _phoenix_capture_content() -> bool:
-    # Full prompt/response text is only emitted to local collectors. Remote
-    # endpoints receive metadata only.
-    return _phoenix_truthy_env("PHOENIX_CAPTURE_CONTENT", "1") and _phoenix_endpoint_is_local()
+@contextmanager
+def _phoenix_metadata_context():
+    from opentelemetry.context import (
+        Context, _SUPPRESS_HTTP_INSTRUMENTATION_KEY, _SUPPRESS_INSTRUMENTATION_KEY,
+        attach, detach, get_value,
+    )
+
+    # OpenInference copies ambient context attributes into new spans. Keep suppression, not data.
+    suppression_keys = (_SUPPRESS_INSTRUMENTATION_KEY, _SUPPRESS_HTTP_INSTRUMENTATION_KEY)
+    token = attach(Context({key: True for key in suppression_keys if get_value(key)}))
+    try:
+        yield
+    finally:
+        detach(token)
 
 
-def _phoenix_start_span(name: str):
-    tracer = _get_phoenix_tracer()
+@contextmanager
+def _phoenix_start_span(
+    name: str, node_type: str, model_name: str, *, chat_session_key: str | None = None,
+):
+    tracer, capture_content = _get_phoenix_tracing()
     if tracer is None:
-        return nullcontext(None)
-    return tracer.start_as_current_span(name)
+        yield None, False
+        return
+
+    session_id = tags = metadata = None
+    if capture_content:
+        session_id = _phoenix_resolve_session_id(chat_session_key=chat_session_key)
+        tags = _phoenix_build_tags(node_type=node_type, model_name=model_name)
+        metadata = _phoenix_build_trace_metadata(
+            node_type=node_type, model_name=model_name, chat_session_key=chat_session_key,
+        )
+        context = _phoenix_trace_context(session_id, tags, metadata)
+    else:
+        context = _phoenix_metadata_context()
+
+    with context, tracer.start_as_current_span(
+        name, record_exception=False, set_status_on_exception=False,
+    ) as span:
+        _phoenix_begin_llm_span(span, model_name if capture_content else None)
+        _phoenix_set(span, "phoenix.content_capture", capture_content)
+        if capture_content:
+            _phoenix_apply_trace_attrs(span, session_id, tags, metadata)
+            _phoenix_apply_comfy_execution_attrs(span)
+        yield span, capture_content
 
 
 def _phoenix_set(span, key: str, value) -> None:
@@ -128,7 +170,7 @@ def _phoenix_set(span, key: str, value) -> None:
 
 
 def _phoenix_set_text(span, key: str, value, limit: int | None = None) -> None:
-    if value is None or not _phoenix_capture_content():
+    if value is None:
         return
     text_value = str(value)
     if limit is None:
@@ -141,15 +183,20 @@ def _phoenix_set_text(span, key: str, value, limit: int | None = None) -> None:
     _phoenix_set(span, key, text_value)
 
 
-def _phoenix_mark_error(span, exc: BaseException) -> None:
+def _phoenix_mark_error(span, exc: BaseException, capture_content: bool) -> None:
+    if span is None:
+        return
     _phoenix_set(span, "error", True)
-    _phoenix_set(span, "exception.type", exc.__class__.__name__)
-    _phoenix_set(span, "exception.message", str(exc))
     try:
         from opentelemetry.trace import Status, StatusCode
 
-        span.set_status(Status(StatusCode.ERROR, str(exc)))
-        span.record_exception(exc)
+        if capture_content:
+            _phoenix_set(span, "exception.type", exc.__class__.__name__)
+            _phoenix_set(span, "exception.message", str(exc))
+            span.set_status(Status(StatusCode.ERROR, str(exc)))
+            span.record_exception(exc)
+        else:
+            span.set_status(Status(StatusCode.ERROR))
     except Exception:
         pass
 
@@ -221,8 +268,8 @@ def _phoenix_extract_token_counts(response) -> tuple[int | None, int | None]:
     prompt_tokens = data.get("prompt_eval_count")
     completion_tokens = data.get("eval_count")
     return (
-        int(prompt_tokens) if prompt_tokens is not None else None,
-        int(completion_tokens) if completion_tokens is not None else None,
+        prompt_tokens if type(prompt_tokens) is int and prompt_tokens >= 0 else None,
+        completion_tokens if type(completion_tokens) is int and completion_tokens >= 0 else None,
     )
 
 
@@ -335,6 +382,8 @@ def _phoenix_record_ollama_result(
     duration_ms: float,
     request_options: dict[str, Any] | None,
 ) -> None:
+    if span is None:
+        return
     helpers = _phoenix_apply_openinference_helpers()
     prompt_tokens, completion_tokens = _phoenix_extract_token_counts(response)
     if helpers is not None:
@@ -358,9 +407,13 @@ def _phoenix_record_ollama_result(
 
     data = _phoenix_coerce_mapping(response)
     if data is not None:
-        for key in ("total_duration", "load_duration", "prompt_eval_duration", "eval_duration", "done_reason"):
-            if data.get(key) is not None:
-                _phoenix_set(span, f"ollama.{key}", data.get(key))
+        for key in ("total_duration", "load_duration", "prompt_eval_duration", "eval_duration"):
+            value = data.get(key)
+            if type(value) is int and value >= 0:
+                _phoenix_set(span, f"ollama.{key}", value)
+        reason = data.get("done_reason")
+        if isinstance(reason, str) and reason in {"stop", "length", "load", "unload"}:
+            _phoenix_set(span, "ollama.done_reason", reason)
 
 
 def _phoenix_mark_ok(span) -> None:
@@ -516,7 +569,7 @@ def _phoenix_apply_comfy_execution_attrs(span) -> None:
         _phoenix_set(span, "comfy.prompt_id", prompt_id)
     if node_id:
         _phoenix_set(span, "comfy.node_id", node_id)
-# --- End Phoenix tracing helpers (Codex) ---
+# --- End Phoenix tracing helpers ---
 
 # For type checking only. Torch is not installed at runtime
 if TYPE_CHECKING:
@@ -865,53 +918,45 @@ format: {format}
             "comfy.node.type": "OllamaGenerateV2",
             "llm.provider": "ollama",
             "llm.system": "ollama",
-            "llm.model_name": model,
-            "ollama.url": url,
-            "ollama.keep_alive": request_keep_alive,
-            "ollama.format": format,
             "ollama.think": bool(think),
-            "ollama.has_context": context is not None,
             "ollama.image_count": 0 if images_b64 is None else len(images_b64),
-            "input.mime_type": "text/plain",
-            "phoenix.content_capture": _phoenix_capture_content(),
+            "ollama.has_context": context is not None,
         }
-        session_id = _phoenix_resolve_session_id()
-        trace_tags = _phoenix_build_tags(node_type="OllamaGenerateV2", model_name=model)
-        trace_metadata = _phoenix_build_trace_metadata(
-            node_type="OllamaGenerateV2",
-            model_name=model,
-        )
-        with _phoenix_trace_context(session_id, trace_tags, trace_metadata):
-            with _phoenix_start_span("comfyui.ollama.generate") as span:
-                _phoenix_apply_trace_attrs(span, session_id, trace_tags, trace_metadata)
-                _phoenix_apply_comfy_execution_attrs(span)
-                for key, value in phoenix_attrs.items():
-                    _phoenix_set(span, key, value)
+        with _phoenix_start_span("comfyui.ollama.generate", "OllamaGenerateV2", model) as (span, capture_content):
+            if capture_content:
+                phoenix_attrs.update({
+                    "ollama.url": url,
+                    "ollama.keep_alive": request_keep_alive,
+                    "ollama.format": format,
+                    "input.mime_type": "text/plain",
+                })
                 input_messages = _phoenix_build_generate_messages(system, prompt)
-                _phoenix_begin_llm_span(span, model)
                 _phoenix_record_llm_messages(span, input_messages, None)
-                started_at = time.perf_counter()
-                try:
-                    response = client.generate(
-                        model=model,
-                        system=system,
-                        prompt=prompt,
-                        images=images_b64,
-                        context=context,
-                        think=think,
-                        options=request_options,
-                        keep_alive= request_keep_alive,
-                        format=format,
-                    )
-                except Exception as exc:
-                    _phoenix_mark_error(span, exc)
-                    raise
-                duration_ms = round((time.perf_counter() - started_at) * 1000, 2)
+            for key, value in phoenix_attrs.items():
+                _phoenix_set(span, key, value)
+            started_at = time.perf_counter()
+            try:
+                response = client.generate(
+                    model=model,
+                    system=system,
+                    prompt=prompt,
+                    images=images_b64,
+                    context=context,
+                    think=think,
+                    options=request_options,
+                    keep_alive= request_keep_alive,
+                    format=format,
+                )
+            except Exception as exc:
+                _phoenix_mark_error(span, exc, capture_content)
+                raise
+            duration_ms = round((time.perf_counter() - started_at) * 1000, 2)
+            _phoenix_record_ollama_result(span, response, duration_ms, request_options if capture_content else None)
+            if capture_content:
                 response_text = _phoenix_extract_generate_text(response)
                 thinking_text = _phoenix_extract_generate_thinking(response) if think else None
-                _phoenix_record_ollama_result(span, response, duration_ms, request_options)
                 _phoenix_record_llm_messages(span, input_messages, response_text, thinking_text)
-                _phoenix_mark_ok(span)
+            _phoenix_mark_ok(span)
 
         if debug_print:
             print("\n--- ollama generate v2 response:")
@@ -1170,51 +1215,44 @@ format: {format}
             "comfy.node.type": "OllamaChat",
             "llm.provider": "ollama",
             "llm.system": "ollama",
-            "llm.model_name": model,
-            "ollama.url": url,
-            "ollama.keep_alive": request_keep_alive,
-            "ollama.format": ollama_format or "",
             "ollama.think": bool(think),
-            "ollama.session_key": session_key,
-            "ollama.message_count": len(messages_for_api),
             "ollama.image_count": 0 if images_b64 is None else len(images_b64),
-            "input.mime_type": "text/plain",
-            "phoenix.content_capture": _phoenix_capture_content(),
+            "ollama.message_count": len(messages_for_api),
         }
-        session_id = _phoenix_resolve_session_id(chat_session_key=session_key)
-        trace_tags = _phoenix_build_tags(node_type="OllamaChat", model_name=model)
-        trace_metadata = _phoenix_build_trace_metadata(
-            node_type="OllamaChat",
-            model_name=model,
-            chat_session_key=session_key,
-        )
-        with _phoenix_trace_context(session_id, trace_tags, trace_metadata):
-            with _phoenix_start_span("comfyui.ollama.chat") as span:
-                _phoenix_apply_trace_attrs(span, session_id, trace_tags, trace_metadata)
-                _phoenix_apply_comfy_execution_attrs(span)
-                for key, value in phoenix_attrs.items():
-                    _phoenix_set(span, key, value)
+        with _phoenix_start_span(
+            "comfyui.ollama.chat", "OllamaChat", model, chat_session_key=session_key,
+        ) as (span, capture_content):
+            if capture_content:
+                phoenix_attrs.update({
+                    "ollama.url": url,
+                    "ollama.keep_alive": request_keep_alive,
+                    "ollama.format": ollama_format or "",
+                    "input.mime_type": "text/plain",
+                    "ollama.session_key": session_key,
+                })
                 input_messages = _phoenix_sanitize_messages(messages_for_api)
-                _phoenix_begin_llm_span(span, model)
                 _phoenix_record_llm_messages(span, input_messages, None)
-                started_at = time.perf_counter()
-                try:
-                    response = client.chat(
-                        model=model,
-                        messages=messages_for_api,
-                        options=request_options,
-                        keep_alive=request_keep_alive,
-                        format=ollama_format,
-                    )
-                except Exception as exc:
-                    _phoenix_mark_error(span, exc)
-                    raise
-                duration_ms = round((time.perf_counter() - started_at) * 1000, 2)
+            for key, value in phoenix_attrs.items():
+                _phoenix_set(span, key, value)
+            started_at = time.perf_counter()
+            try:
+                response = client.chat(
+                    model=model,
+                    messages=messages_for_api,
+                    options=request_options,
+                    keep_alive=request_keep_alive,
+                    format=ollama_format,
+                )
+            except Exception as exc:
+                _phoenix_mark_error(span, exc, capture_content)
+                raise
+            duration_ms = round((time.perf_counter() - started_at) * 1000, 2)
+            _phoenix_record_ollama_result(span, response, duration_ms, request_options if capture_content else None)
+            if capture_content:
                 response_text = _phoenix_extract_chat_text(response)
                 thinking_text = _phoenix_extract_chat_thinking(response) if think else None
-                _phoenix_record_ollama_result(span, response, duration_ms, request_options)
                 _phoenix_record_llm_messages(span, input_messages, response_text, thinking_text)
-                _phoenix_mark_ok(span)
+            _phoenix_mark_ok(span)
 
         if debug_print:
             print("\n--- ollama chat response:")
