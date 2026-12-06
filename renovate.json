@@ -1,0 +1,29 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "forkProcessing": "enabled",
+  "baseBranchPatterns": ["main"],
+  "enabledManagers": ["pip_requirements"],
+  "includePaths": ["requirements.txt"],
+  "dependencyDashboardApproval": true,
+  "prConcurrentLimit": 1,
+  "branchConcurrentLimit": 1,
+  "prHourlyLimit": 1,
+  "automerge": false,
+  "lockFileMaintenance": { "enabled": false },
+  "vulnerabilityAlerts": { "enabled": false },
+  "osvVulnerabilityAlerts": false,
+  "packageRules": [
+    {
+      "matchManagers": ["pip_requirements"],
+      "matchFileNames": ["requirements.txt"],
+      "matchPackageNames": ["!arize-phoenix-otel", "!openinference-semantic-conventions"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["pip_requirements"],
+      "matchFileNames": ["requirements.txt"],
+      "matchPackageNames": ["arize-phoenix-otel", "openinference-semantic-conventions"],
+      "rangeStrategy": "bump"
+    }
+  ]
+}
